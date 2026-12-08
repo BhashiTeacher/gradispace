@@ -79,7 +79,7 @@ app.use((err, _req, res, _next) => {
   const status = err.status || 500;
   res.status(status).json({
     error:   err.code    || 'server_error',
-    message: status < 500 ? err.message : (process.env.NODE_ENV === 'production' ? 'Something went wrong.' : err.message),
+    message: (status < 500 || err.expose) ? err.message : (process.env.NODE_ENV === 'production' ? 'Something went wrong.' : err.message),
   });
 });
 

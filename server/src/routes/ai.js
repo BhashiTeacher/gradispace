@@ -9,6 +9,14 @@ const { checkAiLimit, requirePlan } = require('../middleware/plan');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
 // ── Claude API ────────────────────────────────────────────────────────────────
+// The only place a model name lives. Override with ANTHROPIC_MODEL when a model
+// is retired; every AI path (text, vision, PDF, import paper) goes through callClaude.
+const ANTHROPIC_MODEL = (process.env.ANTHROPIC_MODEL || '').trim() || 'claude-sonnet-5-5';
+
+// Current models think before answering, and that thinking counts against
+// max_tokens, so leave room for it on top of a 20-question JSON array.
+const MAX_TOKENS = 16000;
+
 async function callClaude(messages, system) {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -17,13 +25,30 @@ async function callClaude(messages, system) {
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 8192, system, messages }),
+    body: JSON.stringify({ model: ANTHROPIC_MODEL, max_tokens: MAX_TOKENS, system, messages }),
   });
   if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Anthropic API error ${res.status}: ${err}`);
+    const body = await res.text();
+    let apiError = null;
+    try { apiError = JSON.parse(body).error; } catch {}
+
+    // A retired or mistyped model comes back as 404 not_found_error.
+    if (res.status === 404 && apiError?.type === 'not_found_error') {
+      console.error(`[AI] AI model unavailable, update ANTHROPIC_MODEL (current: "${ANTHROPIC_MODEL}"). Anthropic said: ${apiError.message || body}`);
+      const err = new Error('AI generation is temporarily unavailable. Nothing is wrong with your content — please try again later or contact support.');
+      err.status = 503;
+      err.code   = 'ai_model_unavailable';
+      err.expose = true; // safe to show the teacher as-is
+      throw err;
+    }
+    throw new Error(`Anthropic API error ${res.status}: ${body}`);
   }
   return res.json();
+}
+
+// The reply text is not always content[0]: thinking blocks can come first.
+function responseText(aiRes) {
+  return (aiRes.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
 }
 
 // ── JSON salvager ─────────────────────────────────────────────────────────────
@@ -131,7 +156,7 @@ function applyTypeCounts(questions, counts) {
 async function generateQuestions(content, { n, difficulty, subject, topic, gradeLevel, counts }) {
   const system = buildGenerateSystem(n, difficulty, subject, topic, gradeLevel, counts);
   const aiRes  = await callClaude([{ role: 'user', content }], system);
-  const first  = salvageJSON(aiRes.content?.[0]?.text || '');
+  const first  = salvageJSON(responseText(aiRes));
   if (!counts) return first;
 
   let { mcq, sa } = applyTypeCounts(first, counts);
@@ -146,7 +171,7 @@ async function generateQuestions(content, { n, difficulty, subject, topic, grade
     const topUpSystem = buildGenerateSystem(missing.mcqCount + missing.saCount, difficulty, subject, topic, gradeLevel, missing);
     try {
       const extraRes = await callClaude([{ role: 'user', content: topUpContent }], topUpSystem);
-      const extra    = applyTypeCounts(salvageJSON(extraRes.content?.[0]?.text || ''), missing);
+      const extra    = applyTypeCounts(salvageJSON(responseText(extraRes)), missing);
       mcq = mcq.concat(extra.mcq);
       sa  = sa.concat(extra.sa);
     } catch (err) {
@@ -325,7 +350,7 @@ Preserve all stimulus/context boxes. No markdown. Just the JSON array.`;
         ],
       }], system);
 
-      const raw       = aiRes.content?.[0]?.text || '';
+      const raw       = responseText(aiRes);
       const questions = salvageJSON(raw);
 
       await incrementAiUsage(req.teacherId);
@@ -460,7 +485,7 @@ Omit "passage" if not present. For short_answer omit "options". No markdown, no 
       contentItems.push({ type: 'text', text: 'Extract all questions from this exam paper exactly as they appear. Return only the JSON array.' });
 
       const aiRes     = await callClaude([{ role: 'user', content: contentItems }], system);
-      const raw       = aiRes.content?.[0]?.text || '';
+      const raw       = responseText(aiRes);
       const questions = salvageJSON(raw);
 
       await incrementAiUsage(req.teacherId);
